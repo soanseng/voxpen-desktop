@@ -689,8 +689,22 @@ pub fn run() {
             commands::write_text_file,
             commands::get_active_app_name,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Put other apps' volume back if we quit mid-recording; otherwise
+            // the ducked level would stick until the user fixes it by hand.
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Err(e) = state.audio_ducker.restore() {
+                        eprintln!("audio restore on exit failed: {e}");
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]

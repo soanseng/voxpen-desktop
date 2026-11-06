@@ -27,6 +27,87 @@ pub fn create_audio_ducker() -> Arc<dyn AudioDucker> {
     }
 }
 
+/// Bookkeeping for volumes we lowered and still owe a restore.
+///
+/// Entries survive repeated `duck()` calls. If a stop task restored before
+/// its matching duck ran, or duck ran twice without a restore in between,
+/// the first-seen (true original) volume is kept so `restore()` can still put
+/// it back. Only `clear()` after a restore forgets them. The old code cleared
+/// the list at the start of every duck, which is how volumes got stuck low.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub(crate) struct DuckLedger<K, V> {
+    entries: Vec<(K, V)>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+impl<K: PartialEq, V> DuckLedger<K, V> {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Record the original volume for `key`. Returns `false` (and keeps the
+    /// earlier value) if the key is already tracked.
+    pub fn remember(&mut self, key: K, original: V) -> bool {
+        if self.entries.iter().any(|(k, _)| *k == key) {
+            return false;
+        }
+        self.entries.push((key, original));
+        true
+    }
+
+    pub fn entries(&self) -> &[(K, V)] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::DuckLedger;
+
+    #[test]
+    fn should_remember_original_volume_once_per_session() {
+        let mut ledger: DuckLedger<&str, f32> = DuckLedger::new();
+
+        assert!(ledger.remember("chrome", 0.8));
+        // A second duck() before restore() must not overwrite the original
+        // with the already-ducked level.
+        assert!(!ledger.remember("chrome", 0.2));
+
+        assert_eq!(ledger.entries(), &[("chrome", 0.8)]);
+    }
+
+    #[test]
+    fn should_keep_unrestored_entries_when_ducking_again() {
+        let mut ledger: DuckLedger<&str, f32> = DuckLedger::new();
+
+        ledger.remember("chrome", 0.8);
+        ledger.remember("spotify", 0.5);
+
+        assert_eq!(ledger.entries(), &[("chrome", 0.8), ("spotify", 0.5)]);
+    }
+
+    #[test]
+    fn should_be_empty_after_clear() {
+        let mut ledger: DuckLedger<&str, f32> = DuckLedger::new();
+
+        ledger.remember("chrome", 0.8);
+        assert!(!ledger.is_empty());
+
+        ledger.clear();
+        assert!(ledger.is_empty());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows: WASAPI session volume control
 // ---------------------------------------------------------------------------
@@ -47,11 +128,7 @@ mod windows_impl {
     };
     use windows::core::Interface;
 
-    /// Saved volume for a single audio session, identified by session ID.
-    struct SavedVolume {
-        session_id: String,
-        original_volume: f32,
-    }
+    use super::DuckLedger;
 
     /// RAII guard that calls `CoUninitialize` on drop only if we initialized COM.
     struct ComGuard {
@@ -88,13 +165,16 @@ mod windows_impl {
     }
 
     pub struct WindowsAudioDucker {
-        saved: Mutex<Vec<SavedVolume>>,
+        /// Keyed by session *instance* identifier (unique per session), not
+        /// the plain session identifier, which several sessions of one app
+        /// (browser tabs, for example) share.
+        saved: Mutex<DuckLedger<String, f32>>,
     }
 
     impl WindowsAudioDucker {
         pub fn new() -> Self {
             Self {
-                saved: Mutex::new(Vec::new()),
+                saved: Mutex::new(DuckLedger::new()),
             }
         }
 
@@ -131,11 +211,12 @@ mod windows_impl {
                     .GetCount()
                     .map_err(|e| AppError::Audio(format!("session count: {e}")))?;
 
+                // Deliberately NOT cleared: anything still in the ledger is a
+                // volume we lowered and have not yet restored.
                 let mut saved = self
                     .saved
                     .lock()
-                    .map_err(|e| AppError::Audio(format!("lock: {e}")))?;
-                saved.clear();
+                    .unwrap_or_else(|e| e.into_inner());
 
                 for i in 0..count {
                     let session: IAudioSessionControl = match session_enum.GetSession(i) {
@@ -171,15 +252,12 @@ mod windows_impl {
                         continue;
                     }
 
-                    let session_id = match session2.GetSessionIdentifier() {
+                    let session_id = match session2.GetSessionInstanceIdentifier() {
                         Ok(id) => id.to_string().unwrap_or_else(|_| format!("pid-{pid}")),
                         Err(_) => format!("pid-{pid}"),
                     };
 
-                    saved.push(SavedVolume {
-                        session_id,
-                        original_volume: current,
-                    });
+                    saved.remember(session_id, current);
 
                     let _ = volume.SetMasterVolume(target, std::ptr::null());
                 }
@@ -236,7 +314,7 @@ mod windows_impl {
                         Err(_) => continue,
                     };
 
-                    let session_id = match session2.GetSessionIdentifier() {
+                    let session_id = match session2.GetSessionInstanceIdentifier() {
                         Ok(id) => {
                             let pid = session2.GetProcessId().unwrap_or(0);
                             id.to_string().unwrap_or_else(|_| format!("pid-{pid}"))
@@ -247,12 +325,14 @@ mod windows_impl {
                         }
                     };
 
-                    if let Some(entry) = saved.iter().find(|s| s.session_id == session_id) {
+                    if let Some((_, original)) =
+                        saved.entries().iter().find(|(id, _)| *id == session_id)
+                    {
                         let volume: ISimpleAudioVolume = match session.cast() {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
-                        let _ = volume.SetMasterVolume(entry.original_volume, std::ptr::null());
+                        let _ = volume.SetMasterVolume(*original, std::ptr::null());
                     }
                 }
             }
@@ -278,14 +358,11 @@ mod linux_impl {
     use voxpen_core::audio::ducking::AudioDucker;
     use voxpen_core::error::AppError;
 
-    /// Saved volume for a PulseAudio sink-input.
-    struct SavedSinkInput {
-        index: u32,
-        volume: String, // raw volume string from pactl, e.g. "50%"
-    }
+    use super::DuckLedger;
 
     pub struct LinuxAudioDucker {
-        saved: Mutex<Vec<SavedSinkInput>>,
+        /// sink-input index -> raw volume string from pactl, e.g. "50%".
+        saved: Mutex<DuckLedger<u32, String>>,
         our_pid: String,
     }
 
@@ -304,7 +381,7 @@ mod linux_impl {
             }
 
             Some(Self {
-                saved: Mutex::new(Vec::new()),
+                saved: Mutex::new(DuckLedger::new()),
                 our_pid: std::process::id().to_string(),
             })
         }
@@ -379,12 +456,12 @@ mod linux_impl {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let inputs = Self::parse_sink_inputs(&stdout);
 
-            // Recover from a poisoned mutex
+            // Recover from a poisoned mutex. Deliberately NOT cleared: anything
+            // still in the ledger is a volume we lowered and have not restored.
             let mut saved = self
                 .saved
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            saved.clear();
 
             for (index, volume, pid) in inputs {
                 // Skip our own process
@@ -399,10 +476,7 @@ mod linux_impl {
                     }
                 }
 
-                saved.push(SavedSinkInput {
-                    index,
-                    volume,
-                });
+                saved.remember(index, volume);
 
                 let _ = Command::new("pactl")
                     .args(["set-sink-input-volume", &index.to_string(), &target])
@@ -419,13 +493,9 @@ mod linux_impl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
 
-            for entry in saved.iter() {
+            for (index, volume) in saved.entries() {
                 let _ = Command::new("pactl")
-                    .args([
-                        "set-sink-input-volume",
-                        &entry.index.to_string(),
-                        &entry.volume,
-                    ])
+                    .args(["set-sink-input-volume", &index.to_string(), volume])
                     .output();
             }
 
