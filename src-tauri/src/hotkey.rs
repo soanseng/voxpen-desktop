@@ -643,8 +643,14 @@ async fn do_stop_recording(
         drop(ctrl);
         processing_flag.store(false, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Only clear the error overlay if nothing new started meanwhile.
+        // Resetting unconditionally wiped a recording the user began within
+        // these 2 s: the overlay vanished and the stop was then rejected as
+        // "not currently recording".
         let ctrl = controller.lock().await;
-        ctrl.reset();
+        if matches!(ctrl.current_state(), PipelineState::Error { .. }) {
+            ctrl.reset();
+        }
         return;
     }
 
@@ -657,8 +663,14 @@ async fn do_stop_recording(
         drop(ctrl);
         processing_flag.store(false, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Only clear the error overlay if nothing new started meanwhile.
+        // Resetting unconditionally wiped a recording the user began within
+        // these 2 s: the overlay vanished and the stop was then rejected as
+        // "not currently recording".
         let ctrl = controller.lock().await;
-        ctrl.reset();
+        if matches!(ctrl.current_state(), PipelineState::Error { .. }) {
+            ctrl.reset();
+        }
         return;
     }
 
