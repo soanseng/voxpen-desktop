@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use tauri::AppHandle;
@@ -274,9 +273,10 @@ pub struct AppState {
     pub history: Arc<crate::history::HistoryDb>,
     pub dictionary: Arc<crate::dictionary::DictionaryDb>,
     pub hotkey_manager: Arc<Mutex<crate::hotkey::HotkeyManager>>,
-    /// Signal set after recorder.start() succeeds so the release handler can
-    /// wait for recording to actually begin before calling recorder.stop().
-    pub recording_started: Arc<AtomicBool>,
+    /// Lifecycle of the current recording attempt. Lets a key Release wait
+    /// for its own Press to finish starting, and drops Releases that have no
+    /// matching Press instead of letting them stop the next recording.
+    pub recording_signal: Arc<crate::hotkey::RecordingSignal>,
     /// Handle for the auto-stop timeout task. Aborted on manual stop.
     /// `None` when not recording.
     pub recording_timeout_handle: Arc<tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,

@@ -96,6 +96,91 @@ impl SingleKeyState {
     }
 }
 
+/// Tracks one recording attempt so a key Release can only stop the Press
+/// that started it.
+///
+/// Before this existed, every Release spawned a stop task that waited up to
+/// 3 s for recording to begin. A Release with no matching Press (the press
+/// was ignored while the previous transcription was still processing, or a
+/// key event went missing) would then stop the *next* recording a few
+/// milliseconds after it started. The user's real Release re-armed the trap,
+/// so every retry failed with "Recording was too short".
+pub struct RecordingSignal {
+    /// A press was accepted and the async start task is in flight.
+    start_pending: AtomicBool,
+    /// The recorder is running and nobody has claimed the stop yet.
+    recording: AtomicBool,
+}
+
+/// Outcome of a stop task polling [`RecordingSignal::poll_stop`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopPoll {
+    /// Recording was active and this caller now owns stopping it.
+    Ready,
+    /// A start task is still in flight; poll again shortly.
+    Pending,
+    /// Nothing is recording and no start is pending: drop the stop request.
+    Abandon,
+}
+
+impl RecordingSignal {
+    pub fn new() -> Self {
+        Self {
+            start_pending: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
+        }
+    }
+
+    /// A press was accepted: the async start task is now in flight.
+    pub fn begin_start(&self) {
+        self.recording.store(false, Ordering::SeqCst);
+        self.start_pending.store(true, Ordering::SeqCst);
+    }
+
+    /// The recorder started successfully. Sets `recording` before clearing
+    /// `start_pending` so a concurrent `poll_stop` never sees both false.
+    pub fn mark_started(&self) {
+        self.recording.store(true, Ordering::SeqCst);
+        self.start_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// The start task bailed out before the recorder started.
+    pub fn mark_start_failed(&self) {
+        self.start_pending.store(false, Ordering::SeqCst);
+        self.recording.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::SeqCst)
+    }
+
+    /// Release handler: is there anything for a stop task to wait for?
+    pub fn has_active_attempt(&self) -> bool {
+        self.recording.load(Ordering::SeqCst) || self.start_pending.load(Ordering::SeqCst)
+    }
+
+    /// Stop task: try to claim the active recording.
+    pub fn poll_stop(&self) -> StopPoll {
+        // Read `start_pending` before swapping `recording`: `mark_started`
+        // writes them in the opposite order, so the two can never both read
+        // false while a start is actually completing.
+        let pending = self.start_pending.load(Ordering::SeqCst);
+        if self.recording.swap(false, Ordering::SeqCst) {
+            StopPoll::Ready
+        } else if pending {
+            StopPoll::Pending
+        } else {
+            StopPoll::Abandon
+        }
+    }
+}
+
+impl Default for RecordingSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Look up a key name and return its 1-based index into RDEV_KEY_TABLE.
 fn rdev_key_index(name: &str) -> Option<u8> {
     let key = parse_rdev_key(name)?;
@@ -763,7 +848,7 @@ fn handle_hotkey_event(
     is_combo: bool,
     mode: &RecordingMode,
 ) {
-    let is_recording = state.recording_started.load(Ordering::SeqCst);
+    let is_recording = state.recording_signal.is_recording();
     let action = resolve_action(shortcut_state, mode, is_recording, is_combo);
 
     match action {
@@ -786,7 +871,7 @@ fn handle_hotkey_event(
             let focused_window_id: Option<String> = None;
             let controller = state.controller.clone();
             let recorder = state.recorder.clone();
-            let recording_started = state.recording_started.clone();
+            let recording_signal = state.recording_signal.clone();
             let settings = state.settings.clone();
             let license_mgr = state.license_manager.clone();
             let app_for_err = app.clone();
@@ -799,8 +884,8 @@ fn handle_hotkey_event(
             let auto_tone_override = state.auto_tone_override.clone();
             let audio_ducker = state.audio_ducker.clone();
 
-            // Reset the signal before starting
-            recording_started.store(false, Ordering::SeqCst);
+            // Mark a start as in flight so the matching Release can wait for it.
+            recording_signal.begin_start();
 
             tauri::async_runtime::spawn(async move {
                 // License usage gate — check VoiceInput category specifically
@@ -809,6 +894,7 @@ fn handle_hotkey_event(
                 match &voice_status {
                     voxpen_core::licensing::UsageStatus::Exhausted => {
                         let _ = app_for_err.emit("usage-exhausted", ());
+                        recording_signal.mark_start_failed();
                         processing_flag.store(false, Ordering::SeqCst);
                         return;
                     }
@@ -855,16 +941,17 @@ fn handle_hotkey_event(
                             message: e.to_string(),
                         },
                     );
+                    recording_signal.mark_start_failed();
                     processing_flag.store(false, Ordering::SeqCst);
                     return;
                 }
                 drop(ctrl);
                 match recorder.start() {
                     Ok(()) => {
-                        // Signal that recording has actually started
-                        recording_started.store(true, Ordering::SeqCst);
-
-                        // Duck other apps' audio if enabled
+                        // Duck other apps' audio BEFORE announcing the recording.
+                        // The stop task restores volumes as soon as it sees the
+                        // recording; if duck() ran after that, the lowered volume
+                        // would never be put back.
                         {
                             let s = settings.lock().await;
                             if s.audio_ducking_enabled {
@@ -873,6 +960,9 @@ fn handle_hotkey_event(
                                 }
                             }
                         }
+
+                        // Signal that recording has actually started
+                        recording_signal.mark_started();
 
                         // Read max duration setting
                         let max_secs = {
@@ -890,7 +980,7 @@ fn handle_hotkey_event(
                             let timeout_dictionary = dictionary.clone();
                             let timeout_license_mgr = license_mgr.clone();
                             let timeout_app = app_for_err.clone();
-                            let timeout_recording_started = recording_started.clone();
+                            let timeout_recording_signal = recording_signal.clone();
                             let timeout_processing = processing_flag.clone();
                             let timeout_auto_tone_override = auto_tone_override.clone();
                             let timeout_focused_window_id = focused_window_id.clone();
@@ -905,10 +995,9 @@ fn handle_hotkey_event(
                                     .await;
 
                                 // Only fire if still recording (user may have stopped manually just as timer fired)
-                                if !timeout_recording_started.load(Ordering::SeqCst) {
+                                if timeout_recording_signal.poll_stop() != StopPoll::Ready {
                                     return;
                                 }
-                                timeout_recording_started.store(false, Ordering::SeqCst);
 
                                 // Restore other apps' audio
                                 if let Err(e) = timeout_ducker.restore() {
@@ -957,12 +1046,20 @@ fn handle_hotkey_event(
                         eprintln!("audio start error: {e}");
                         let _ = app_for_err
                             .emit("pipeline-state", &PipelineState::Error { message: msg });
+                        recording_signal.mark_start_failed();
                         processing_flag.store(false, Ordering::SeqCst);
                     }
                 }
             });
         }
         HotkeyAction::Stop => {
+            // A Release with no Press in flight has nothing to stop. Spawning a
+            // waiter here is what used to kill the *next* recording.
+            if !state.recording_signal.has_active_attempt() {
+                eprintln!("hotkey: release without a matching press, ignoring");
+                return;
+            }
+
             let controller = state.controller.clone();
             let recorder = state.recorder.clone();
             let clipboard = state.clipboard.clone();
@@ -972,7 +1069,7 @@ fn handle_hotkey_event(
             let dictionary = state.dictionary.clone();
             let license_mgr = state.license_manager.clone();
             let app_handle = app.clone();
-            let recording_started = state.recording_started.clone();
+            let recording_signal = state.recording_signal.clone();
             let processing_flag = processing.clone();
             let timeout_handle = state.recording_timeout_handle.clone();
             let auto_tone_override = state.auto_tone_override.clone();
@@ -990,18 +1087,26 @@ fn handle_hotkey_event(
                 // Wait for recording to actually start before stopping.
                 // Without this, the release can race ahead of the press async task.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-                while !recording_started.load(Ordering::SeqCst) {
-                    if tokio::time::Instant::now() >= deadline {
-                        eprintln!("recording never started, aborting release handler");
-                        let ctrl = controller.lock().await;
-                        ctrl.reset();
-                        drop(ctrl);
-                        processing_flag.store(false, Ordering::SeqCst);
-                        return;
+                loop {
+                    match recording_signal.poll_stop() {
+                        StopPoll::Ready => break,
+                        // The start task bailed out (quota, mic error) and
+                        // already cleaned up; nothing to stop.
+                        StopPoll::Abandon => return,
+                        StopPoll::Pending => {
+                            if tokio::time::Instant::now() >= deadline {
+                                eprintln!("recording never started, aborting release handler");
+                                recording_signal.mark_start_failed();
+                                let ctrl = controller.lock().await;
+                                ctrl.reset();
+                                drop(ctrl);
+                                processing_flag.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                recording_started.store(false, Ordering::SeqCst);
 
                 // Restore other apps' audio
                 if let Err(e) = audio_ducker.restore() {
@@ -1061,7 +1166,7 @@ fn handle_edit_hotkey_event(
     processing: &Arc<AtomicBool>,
     is_combo: bool,
 ) {
-    let is_recording = state.recording_started.load(Ordering::SeqCst);
+    let is_recording = state.recording_signal.is_recording();
     // Voice edit is always hold-to-record
     let action = resolve_action(
         shortcut_state,
@@ -1083,14 +1188,14 @@ fn handle_edit_hotkey_event(
 
             let controller = state.controller.clone();
             let recorder = state.recorder.clone();
-            let recording_started = state.recording_started.clone();
+            let recording_signal = state.recording_signal.clone();
             let processing_flag = processing.clone();
             let app_for_err = app.clone();
             let audio_ducker = state.audio_ducker.clone();
             let settings = state.settings.clone();
 
-            // Reset before starting
-            recording_started.store(false, Ordering::SeqCst);
+            // Mark a start as in flight so the matching Release can wait for it.
+            recording_signal.begin_start();
 
             tauri::async_runtime::spawn(async move {
                 let ctrl = controller.lock().await;
@@ -1101,6 +1206,7 @@ fn handle_edit_hotkey_event(
                             message: e.to_string(),
                         },
                     );
+                    recording_signal.mark_start_failed();
                     processing_flag.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -1108,9 +1214,7 @@ fn handle_edit_hotkey_event(
 
                 match recorder.start() {
                     Ok(()) => {
-                        recording_started.store(true, Ordering::SeqCst);
-
-                        // Duck other apps' audio if enabled
+                        // Duck BEFORE announcing the recording (see handle_hotkey_event).
                         {
                             let s = settings.lock().await;
                             if s.audio_ducking_enabled {
@@ -1119,11 +1223,14 @@ fn handle_edit_hotkey_event(
                                 }
                             }
                         }
+
+                        recording_signal.mark_started();
                     }
                     Err(e) => {
                         let msg = format_audio_error(&e);
                         let _ = app_for_err
                             .emit("pipeline-state", &PipelineState::Error { message: msg });
+                        recording_signal.mark_start_failed();
                         processing_flag.store(false, Ordering::SeqCst);
                     }
                 }
@@ -1131,6 +1238,11 @@ fn handle_edit_hotkey_event(
         }
 
         HotkeyAction::Stop => {
+            if !state.recording_signal.has_active_attempt() {
+                eprintln!("voice edit: release without a matching press, ignoring");
+                return;
+            }
+
             let controller = state.controller.clone();
             let recorder = state.recorder.clone();
             let clipboard = state.clipboard.clone();
@@ -1140,7 +1252,7 @@ fn handle_edit_hotkey_event(
             let dictionary = state.dictionary.clone();
             let license_mgr = state.license_manager.clone();
             let app_handle = app.clone();
-            let recording_started = state.recording_started.clone();
+            let recording_signal = state.recording_signal.clone();
             let processing_flag = processing.clone();
             let timeout_handle = state.recording_timeout_handle.clone();
             // Capture focused window and active app for paste focus restore / terminal detection.
@@ -1156,18 +1268,24 @@ fn handle_edit_hotkey_event(
 
                 // Wait for recording to actually start before stopping.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-                while !recording_started.load(Ordering::SeqCst) {
-                    if tokio::time::Instant::now() >= deadline {
-                        eprintln!("voice edit: recording never started, aborting");
-                        let ctrl = controller.lock().await;
-                        ctrl.reset();
-                        drop(ctrl);
-                        processing_flag.store(false, Ordering::SeqCst);
-                        return;
+                loop {
+                    match recording_signal.poll_stop() {
+                        StopPoll::Ready => break,
+                        StopPoll::Abandon => return,
+                        StopPoll::Pending => {
+                            if tokio::time::Instant::now() >= deadline {
+                                eprintln!("voice edit: recording never started, aborting");
+                                recording_signal.mark_start_failed();
+                                let ctrl = controller.lock().await;
+                                ctrl.reset();
+                                drop(ctrl);
+                                processing_flag.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                recording_started.store(false, Ordering::SeqCst);
 
                 // Restore other apps' audio
                 if let Err(e) = audio_ducker.restore() {
@@ -1262,7 +1380,7 @@ fn handle_listen_command_hotkey_event(
     processing: &Arc<AtomicBool>,
     is_combo: bool,
 ) {
-    let is_recording = state.recording_started.load(Ordering::SeqCst);
+    let is_recording = state.recording_signal.is_recording();
     let action = resolve_action(
         shortcut_state,
         &RecordingMode::HoldToRecord,
@@ -1291,13 +1409,13 @@ fn start_listen_command_recording(
 
     let controller = state.controller.clone();
     let recorder = state.recorder.clone();
-    let recording_started = state.recording_started.clone();
+    let recording_signal = state.recording_signal.clone();
     let processing_flag = processing.clone();
     let app_for_err = app.clone();
     let audio_ducker = state.audio_ducker.clone();
     let settings = state.settings.clone();
 
-    recording_started.store(false, Ordering::SeqCst);
+    recording_signal.begin_start();
 
     tauri::async_runtime::spawn(async move {
         let ctrl = controller.lock().await;
@@ -1308,6 +1426,7 @@ fn start_listen_command_recording(
                     message: e.to_string(),
                 },
             );
+            recording_signal.mark_start_failed();
             processing_flag.store(false, Ordering::SeqCst);
             return;
         }
@@ -1315,17 +1434,21 @@ fn start_listen_command_recording(
 
         match recorder.start() {
             Ok(()) => {
-                recording_started.store(true, Ordering::SeqCst);
-                let s = settings.lock().await;
-                if s.audio_ducking_enabled {
-                    if let Err(e) = audio_ducker.duck(s.audio_ducking_volume) {
-                        eprintln!("listen command: audio ducking failed (non-fatal): {e}");
+                // Duck BEFORE announcing the recording (see handle_hotkey_event).
+                {
+                    let s = settings.lock().await;
+                    if s.audio_ducking_enabled {
+                        if let Err(e) = audio_ducker.duck(s.audio_ducking_volume) {
+                            eprintln!("listen command: audio ducking failed (non-fatal): {e}");
+                        }
                     }
                 }
+                recording_signal.mark_started();
             }
             Err(e) => {
                 let msg = format_audio_error(&e);
                 let _ = app_for_err.emit("pipeline-state", &PipelineState::Error { message: msg });
+                recording_signal.mark_start_failed();
                 processing_flag.store(false, Ordering::SeqCst);
             }
         }
@@ -1337,6 +1460,11 @@ fn stop_listen_command_recording(
     state: &tauri::State<'_, AppState>,
     processing: &Arc<AtomicBool>,
 ) {
+    if !state.recording_signal.has_active_attempt() {
+        eprintln!("listen command: release without a matching press, ignoring");
+        return;
+    }
+
     let controller = state.controller.clone();
     let recorder = state.recorder.clone();
     let clipboard = state.clipboard.clone();
@@ -1346,7 +1474,7 @@ fn stop_listen_command_recording(
     let dictionary = state.dictionary.clone();
     let license_mgr = state.license_manager.clone();
     let app_handle = app.clone();
-    let recording_started = state.recording_started.clone();
+    let recording_signal = state.recording_signal.clone();
     let processing_flag = processing.clone();
     let timeout_handle = state.recording_timeout_handle.clone();
     #[cfg(target_os = "linux")]
@@ -1358,18 +1486,24 @@ fn stop_listen_command_recording(
 
     tauri::async_runtime::spawn(async move {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !recording_started.load(Ordering::SeqCst) {
-            if tokio::time::Instant::now() >= deadline {
-                eprintln!("listen command: recording never started, aborting");
-                let ctrl = controller.lock().await;
-                ctrl.reset();
-                drop(ctrl);
-                processing_flag.store(false, Ordering::SeqCst);
-                return;
+        loop {
+            match recording_signal.poll_stop() {
+                StopPoll::Ready => break,
+                StopPoll::Abandon => return,
+                StopPoll::Pending => {
+                    if tokio::time::Instant::now() >= deadline {
+                        eprintln!("listen command: recording never started, aborting");
+                        recording_signal.mark_start_failed();
+                        let ctrl = controller.lock().await;
+                        ctrl.reset();
+                        drop(ctrl);
+                        processing_flag.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        recording_started.store(false, Ordering::SeqCst);
 
         if let Err(e) = audio_ducker.restore() {
             eprintln!("listen command: audio restore failed (non-fatal): {e}");
@@ -2036,5 +2170,62 @@ mod tests {
         // but must not emit a second Press that would toggle recording off.
         assert!(!key.on_press());
         assert!(!key.should_emit_debounced_release());
+    }
+
+    #[test]
+    fn should_ignore_release_when_no_recording_attempt_is_active() {
+        let signal = RecordingSignal::new();
+
+        // A Release with no matching Press (e.g. the press was ignored while
+        // the previous transcription was still processing) must not spawn a
+        // stop task that lies in wait for the next recording.
+        assert!(!signal.has_active_attempt());
+        assert_eq!(signal.poll_stop(), StopPoll::Abandon);
+    }
+
+    #[test]
+    fn should_wait_for_pending_start_then_claim_recording_once() {
+        let signal = RecordingSignal::new();
+
+        signal.begin_start();
+        assert!(signal.has_active_attempt());
+        assert!(!signal.is_recording());
+        assert_eq!(signal.poll_stop(), StopPoll::Pending);
+
+        signal.mark_started();
+        assert!(signal.is_recording());
+        assert_eq!(signal.poll_stop(), StopPoll::Ready);
+
+        // The recording has been claimed: a second stop must not run.
+        assert!(!signal.is_recording());
+        assert!(!signal.has_active_attempt());
+        assert_eq!(signal.poll_stop(), StopPoll::Abandon);
+    }
+
+    #[test]
+    fn should_abandon_stop_when_start_fails() {
+        let signal = RecordingSignal::new();
+
+        signal.begin_start();
+        signal.mark_start_failed();
+
+        assert!(!signal.has_active_attempt());
+        assert_eq!(signal.poll_stop(), StopPoll::Abandon);
+    }
+
+    #[test]
+    fn should_not_let_stale_release_kill_next_recording() {
+        let signal = RecordingSignal::new();
+
+        // Stale release: nothing in flight, so the handler drops it.
+        assert!(!signal.has_active_attempt());
+
+        // Next real press/start proceeds untouched.
+        signal.begin_start();
+        signal.mark_started();
+        assert!(signal.is_recording());
+
+        // Only the matching release claims it.
+        assert_eq!(signal.poll_stop(), StopPoll::Ready);
     }
 }

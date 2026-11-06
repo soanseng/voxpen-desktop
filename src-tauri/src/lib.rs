@@ -11,7 +11,6 @@ mod licensing;
 mod recording_store;
 mod state;
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use tauri::{
@@ -317,7 +316,7 @@ pub fn run() {
                 history: Arc::new(history_db),
                 dictionary: Arc::new(dictionary_db),
                 hotkey_manager: Arc::new(Mutex::new(hotkey::HotkeyManager::new())),
-                recording_started: Arc::new(AtomicBool::new(false)),
+                recording_signal: Arc::new(hotkey::RecordingSignal::new()),
                 recording_timeout_handle: Arc::new(tokio::sync::Mutex::new(None)),
                 auto_tone_override,
                 audio_ducker: audio_ducking::create_audio_ducker(),
