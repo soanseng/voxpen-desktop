@@ -108,6 +108,14 @@ mod windows_impl {
             let target = (volume_percent.min(100) as f32) / 100.0;
             let our_pid = Self::current_pid();
 
+            // Hold the lock for the whole duck. A `restore()` that arrives while
+            // we are still enumerating sessions must wait; otherwise it sees an
+            // empty list, returns early, and the volumes we lower are never restored.
+            let mut saved = self
+                .saved
+                .lock()
+                .map_err(|e| AppError::Audio(format!("lock: {e}")))?;
+
             unsafe {
                 let _com = ComGuard::init()?;
 
@@ -131,10 +139,6 @@ mod windows_impl {
                     .GetCount()
                     .map_err(|e| AppError::Audio(format!("session count: {e}")))?;
 
-                let mut saved = self
-                    .saved
-                    .lock()
-                    .map_err(|e| AppError::Audio(format!("lock: {e}")))?;
                 saved.clear();
 
                 for i in 0..count {

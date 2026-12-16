@@ -443,6 +443,23 @@ async fn reset_error_after<S, L>(
     }
 }
 
+/// Show `message` on the overlay, release the `processing` flag so the user can
+/// retry, and clear the error after `show_for` unless something newer replaced it.
+/// Without the delayed reset the pipeline stays in `Error` and the overlay stays up.
+async fn fail_pipeline<S, L>(
+    controller: &tokio::sync::Mutex<voxpen_core::pipeline::controller::PipelineController<S, L>>,
+    processing: &AtomicBool,
+    message: String,
+    show_for: std::time::Duration,
+) where
+    S: voxpen_core::pipeline::controller::SttProvider,
+    L: voxpen_core::pipeline::controller::LlmProvider,
+{
+    controller.lock().await.emit_error(message);
+    processing.store(false, Ordering::SeqCst);
+    reset_error_after(controller, show_for).await;
+}
+
 /// Store the auto-stop timer handle. Stop clears `recording_started` before it
 /// takes the handle, so if the flag is already false the stop ran first and
 /// nobody would abort this timer; it would later cut a *different* recording.
@@ -1193,10 +1210,15 @@ fn handle_edit_hotkey_event(
                         }
                     }
                     Err(e) => {
-                        let msg = format_audio_error(&e);
-                        let _ = app_for_err
-                            .emit("pipeline-state", &PipelineState::Error { message: msg });
-                        processing_flag.store(false, Ordering::SeqCst);
+                        // Go through the controller: it is already in `Recording`, so a
+                        // bare event would leave the tray/overlay stuck in that state.
+                        fail_pipeline(
+                            &controller,
+                            &processing_flag,
+                            format_audio_error(&e),
+                            ERROR_DISPLAY_DURATION,
+                        )
+                        .await;
                     }
                 }
             });
@@ -1280,27 +1302,34 @@ fn handle_edit_hotkey_event(
                 {
                     Ok(Ok(Some(text))) => text,
                     Ok(Ok(None)) => {
-                        let ctrl = controller.lock().await;
-                        ctrl.emit_error(
+                        fail_pipeline(
+                            &controller,
+                            &processing_flag,
                             "No text selected. Please select text before using Voice Edit."
                                 .to_string(),
-                        );
-                        drop(ctrl);
-                        processing_flag.store(false, Ordering::SeqCst);
+                            ERROR_DISPLAY_DURATION,
+                        )
+                        .await;
                         return;
                     }
                     Ok(Err(e)) => {
-                        let ctrl = controller.lock().await;
-                        ctrl.emit_error(format!("Failed to copy selection: {e}"));
-                        drop(ctrl);
-                        processing_flag.store(false, Ordering::SeqCst);
+                        fail_pipeline(
+                            &controller,
+                            &processing_flag,
+                            format!("Failed to copy selection: {e}"),
+                            ERROR_DISPLAY_DURATION,
+                        )
+                        .await;
                         return;
                     }
                     Err(e) => {
-                        let ctrl = controller.lock().await;
-                        ctrl.emit_error(format!("Failed to copy selection: {e}"));
-                        drop(ctrl);
-                        processing_flag.store(false, Ordering::SeqCst);
+                        fail_pipeline(
+                            &controller,
+                            &processing_flag,
+                            format!("Failed to copy selection: {e}"),
+                            ERROR_DISPLAY_DURATION,
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -1568,13 +1597,12 @@ async fn do_voice_edit_stop(
     let voice_status =
         license_mgr.check_category(voxpen_core::licensing::UsageCategory::VoiceInput);
     if voice_status == voxpen_core::licensing::UsageStatus::Exhausted {
-        let ctrl = controller.lock().await;
-        ctrl.emit_error(
+        controller.lock().await.emit_error(
             "Daily voice limit reached. Upgrade to Pro for unlimited access.".to_string(),
         );
-        drop(ctrl);
         let _ = app.emit("usage-exhausted", ());
         processing_flag.store(false, Ordering::SeqCst);
+        reset_error_after(&controller, QUOTA_NOTICE_DURATION).await;
         return;
     }
 
@@ -1591,10 +1619,13 @@ async fn do_voice_edit_stop(
     let llm_key = match crate::state::get_api_key_from_handle(&app, &refinement_provider) {
         Ok(k) => k,
         Err(e) => {
-            let ctrl = controller.lock().await;
-            ctrl.emit_error(format!("LLM API key not configured: {e}"));
-            drop(ctrl);
-            processing_flag.store(false, Ordering::SeqCst);
+            fail_pipeline(
+                &controller,
+                &processing_flag,
+                format!("LLM API key not configured: {e}"),
+                ERROR_DISPLAY_DURATION,
+            )
+            .await;
             return;
         }
     };
@@ -1628,18 +1659,24 @@ async fn do_voice_edit_stop(
         Ok(Ok(text)) => text,
         Ok(Err(e)) => {
             eprintln!("voice edit: LLM failed: {e}");
-            let ctrl = controller.lock().await;
-            ctrl.emit_error(format!("Voice edit failed: {e}"));
-            drop(ctrl);
-            processing_flag.store(false, Ordering::SeqCst);
+            fail_pipeline(
+                &controller,
+                &processing_flag,
+                format!("Voice edit failed: {e}"),
+                ERROR_DISPLAY_DURATION,
+            )
+            .await;
             return;
         }
         Err(_) => {
             eprintln!("voice edit: LLM timed out");
-            let ctrl = controller.lock().await;
-            ctrl.emit_error("Voice edit timed out after 30s".to_string());
-            drop(ctrl);
-            processing_flag.store(false, Ordering::SeqCst);
+            fail_pipeline(
+                &controller,
+                &processing_flag,
+                "Voice edit timed out after 30s".to_string(),
+                ERROR_DISPLAY_DURATION,
+            )
+            .await;
             return;
         }
     };
@@ -2084,6 +2121,36 @@ mod tests {
         // clickable; it is not part of core:window:default and failures are swallowed.
         let caps = include_str!("../capabilities/desktop.json");
         assert!(caps.contains("core:window:allow-set-ignore-cursor-events"));
+    }
+
+    #[tokio::test]
+    async fn should_show_error_then_release_processing_and_clear() {
+        use voxpen_core::pipeline::state::PipelineState;
+        let controller = test_controller();
+        controller.lock().await.on_start_recording().unwrap();
+        let processing = AtomicBool::new(true);
+
+        let failing = fail_pipeline(
+            &controller,
+            &processing,
+            "Voice edit failed".to_string(),
+            std::time::Duration::from_millis(80),
+        );
+        let observer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            // While the error is on screen the user may already retry.
+            assert!(!processing.load(Ordering::SeqCst));
+            assert!(matches!(
+                controller.lock().await.current_state(),
+                PipelineState::Error { .. }
+            ));
+        };
+        tokio::join!(failing, observer);
+
+        assert!(matches!(
+            controller.lock().await.current_state(),
+            PipelineState::Idle
+        ));
     }
 
     #[tokio::test]
