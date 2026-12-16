@@ -921,6 +921,10 @@ pub async fn retry_transcription(
         entry.audio_duration_ms,
         &stt_provider,
     )?;
+    // Retry succeeded: the saved audio has no further use.
+    if let Err(e) = state.history.discard_recording(&id) {
+        eprintln!("failed to discard retried recording: {e}");
+    }
 
     state
         .history

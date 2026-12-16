@@ -295,6 +295,12 @@ pub fn run() {
             let db_path = app_data_dir.join("voxpen.db");
             let history_db =
                 history::HistoryDb::open(db_path.clone()).expect("failed to open history DB");
+            // Free WAVs that no failed entry can retry (older builds kept every recording).
+            match history_db.reconcile_recordings(&app_data_dir.join("recordings")) {
+                Ok(n) if n > 0 => eprintln!("removed {n} unneeded saved recordings"),
+                Ok(_) => {}
+                Err(e) => eprintln!("recording cleanup failed: {e}"),
+            }
             let dictionary_db =
                 dictionary::DictionaryDb::open(db_path.clone()).expect("failed to open dictionary DB");
 

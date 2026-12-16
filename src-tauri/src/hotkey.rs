@@ -417,6 +417,64 @@ fn schedule_single_key_release(
     });
 }
 
+/// How long an error stays on the overlay before it is cleared.
+const ERROR_DISPLAY_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The quota notice stays up a little longer than the frontend's 5 s upgrade prompt.
+const QUOTA_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_millis(5500);
+
+/// Clear a displayed error after `delay`, but only if the controller still
+/// shows an error. The user may have started a new recording in the meantime;
+/// resetting then would drop that recording ("not currently recording").
+async fn reset_error_after<S, L>(
+    controller: &tokio::sync::Mutex<voxpen_core::pipeline::controller::PipelineController<S, L>>,
+    delay: std::time::Duration,
+) where
+    S: voxpen_core::pipeline::controller::SttProvider,
+    L: voxpen_core::pipeline::controller::LlmProvider,
+{
+    tokio::time::sleep(delay).await;
+    let ctrl = controller.lock().await;
+    if matches!(
+        ctrl.current_state(),
+        voxpen_core::pipeline::state::PipelineState::Error { .. }
+    ) {
+        ctrl.reset();
+    }
+}
+
+/// Store the auto-stop timer handle. Stop clears `recording_started` before it
+/// takes the handle, so if the flag is already false the stop ran first and
+/// nobody would abort this timer; it would later cut a *different* recording.
+async fn install_timeout_handle(
+    slot: &tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    handle: tauri::async_runtime::JoinHandle<()>,
+    recording_started: &AtomicBool,
+) {
+    *slot.lock().await = Some(handle);
+    if !recording_started.load(Ordering::SeqCst) {
+        if let Some(h) = slot.lock().await.take() {
+            h.abort();
+        }
+    }
+}
+
+/// User-facing error for a recording too short to transcribe, or `None` if
+/// it is long enough. Zero samples means the input device delivered no audio
+/// at all (muted, missing, or failing driver), not that the user let go early.
+fn short_recording_message(pcm_len: usize, label: &str) -> Option<String> {
+    if pcm_len == 0 {
+        Some(
+            "No audio received from the microphone. Check the input device in your system sound settings."
+                .to_string(),
+        )
+    } else if pcm_len < 4000 {
+        Some(format!("{label} was too short. Speak for at least 0.25 seconds."))
+    } else {
+        None
+    }
+}
+
 /// Returns true if shortcut string is a combo (contains '+').
 pub(crate) fn is_combo_shortcut(s: &str) -> bool {
     s.contains('+')
@@ -550,16 +608,13 @@ async fn do_stop_recording(
 
     let pcm_len = pcm_data.len();
 
-    // Reject very short recordings (<0.25s at 16kHz) with visible feedback.
-    if pcm_len < 4000 {
-        let message = "Recording was too short. Speak for at least 0.25 seconds.".to_string();
+    // Reject empty or very short recordings (<0.25s at 16kHz) with visible feedback.
+    if let Some(message) = short_recording_message(pcm_len, "Recording") {
         let ctrl = controller.lock().await;
         ctrl.emit_error(message);
         drop(ctrl);
         processing_flag.store(false, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let ctrl = controller.lock().await;
-        ctrl.reset();
+        reset_error_after(&controller, ERROR_DISPLAY_DURATION).await;
         return;
     }
 
@@ -571,9 +626,7 @@ async fn do_stop_recording(
         ctrl.emit_error(message);
         drop(ctrl);
         processing_flag.store(false, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let ctrl = controller.lock().await;
-        ctrl.reset();
+        reset_error_after(&controller, ERROR_DISPLAY_DURATION).await;
         return;
     }
 
@@ -627,7 +680,8 @@ async fn do_stop_recording(
             provider: s.stt_provider.clone(),
             status: TranscriptionStatus::Completed,
             error_message: None,
-            audio_path: audio_path.clone(),
+            // A successful dictation needs no retry audio; the WAV is removed below.
+            audio_path: None,
             kind: voxpen_core::history::TranscriptionKind::Dictation,
             llm_provider: None,
             llm_model: None,
@@ -635,8 +689,15 @@ async fn do_stop_recording(
         let auto_paste = s.auto_paste;
         drop(s);
 
-        if let Err(e) = history.insert(&entry) {
-            eprintln!("history insert error: {e}");
+        // Remove the WAV only once the history row is saved; if the insert fails,
+        // keep the audio rather than lose both the text record and the recording.
+        match history.insert(&entry) {
+            Ok(()) => {
+                if let Some(path) = &audio_path {
+                    crate::recording_store::remove_recording(path);
+                }
+            }
+            Err(e) => eprintln!("history insert error: {e}"),
         }
 
         // Record per-category usage for licensing and update tray
@@ -808,8 +869,18 @@ fn handle_hotkey_event(
                     license_mgr.check_category(voxpen_core::licensing::UsageCategory::VoiceInput);
                 match &voice_status {
                     voxpen_core::licensing::UsageStatus::Exhausted => {
+                        // Moving the controller out of Idle is what shows the overlay
+                        // window; without it the upgrade prompt renders into a hidden window.
+                        controller.lock().await.emit_error(
+                            "Daily voice limit reached. Upgrade to Pro for unlimited access."
+                                .to_string(),
+                        );
                         let _ = app_for_err.emit("usage-exhausted", ());
                         processing_flag.store(false, Ordering::SeqCst);
+                        let controller = controller.clone();
+                        tauri::async_runtime::spawn(async move {
+                            reset_error_after(&controller, QUOTA_NOTICE_DURATION).await;
+                        });
                         return;
                     }
                     voxpen_core::licensing::UsageStatus::Warning { remaining } => {
@@ -949,7 +1020,8 @@ fn handle_hotkey_event(
                                 *timeout_auto_tone_override.lock().await = None;
                             });
 
-                            *timeout_handle.lock().await = Some(handle);
+                            install_timeout_handle(&timeout_handle, handle, &recording_started)
+                                .await;
                         }
                     }
                     Err(e) => {
@@ -1715,11 +1787,9 @@ async fn do_listen_command_stop(
 
     let pcm_len = pcm_data.len();
 
-    if pcm_len < 4000 {
+    if let Some(message) = short_recording_message(pcm_len, "Command recording") {
         let ctrl = controller.lock().await;
-        ctrl.emit_error(
-            "Command recording was too short. Speak for at least 0.25 seconds.".to_string(),
-        );
+        ctrl.emit_error(message);
         drop(ctrl);
         processing_flag.store(false, Ordering::SeqCst);
         return;
@@ -1970,6 +2040,130 @@ fn format_audio_error(err: &voxpen_core::error::AppError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct NoStt;
+    impl voxpen_core::pipeline::controller::SttProvider for NoStt {
+        fn transcribe(
+            &self,
+            _pcm: Vec<i16>,
+            _hint: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<String, voxpen_core::error::AppError>> + Send>>
+        {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+    struct NoLlm;
+    impl voxpen_core::pipeline::controller::LlmProvider for NoLlm {
+        fn refine(
+            &self,
+            _text: String,
+            _lang: voxpen_core::pipeline::state::Language,
+            _vocab: Vec<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<String, voxpen_core::error::AppError>> + Send>>
+        {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+    fn test_controller() -> tokio::sync::Mutex<
+        voxpen_core::pipeline::controller::PipelineController<NoStt, NoLlm>,
+    > {
+        use voxpen_core::pipeline::controller::{PipelineConfig, PipelineController};
+        use voxpen_core::pipeline::state::Language;
+        tokio::sync::Mutex::new(PipelineController::new(
+            PipelineConfig::new(None, Language::Auto),
+            NoStt,
+            NoLlm,
+        ))
+    }
+
+    #[test]
+    fn should_grant_overlay_the_cursor_events_permission_it_calls() {
+        // Overlay.tsx calls setIgnoreCursorEvents(false) so the upgrade buttons are
+        // clickable; it is not part of core:window:default and failures are swallowed.
+        let caps = include_str!("../capabilities/desktop.json");
+        assert!(caps.contains("core:window:allow-set-ignore-cursor-events"));
+    }
+
+    #[tokio::test]
+    async fn should_clear_error_after_delay() {
+        use voxpen_core::pipeline::state::PipelineState;
+        let controller = test_controller();
+        controller.lock().await.emit_error("boom".to_string());
+
+        reset_error_after(&controller, std::time::Duration::from_millis(10)).await;
+
+        assert!(matches!(
+            controller.lock().await.current_state(),
+            PipelineState::Idle
+        ));
+    }
+
+    #[tokio::test]
+    async fn should_not_reset_a_recording_started_while_error_was_shown() {
+        use voxpen_core::pipeline::state::PipelineState;
+        let controller = test_controller();
+        controller.lock().await.emit_error("No speech detected".to_string());
+
+        let delayed = reset_error_after(&controller, std::time::Duration::from_millis(80));
+        let user_presses_hotkey = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            controller.lock().await.on_start_recording().unwrap();
+        };
+        tokio::join!(delayed, user_presses_hotkey);
+
+        assert!(matches!(
+            controller.lock().await.current_state(),
+            PipelineState::Recording
+        ));
+    }
+
+    #[tokio::test]
+    async fn should_abort_timeout_timer_when_stop_already_ran() {
+        let fired = Arc::new(AtomicBool::new(false));
+        let f = fired.clone();
+        let timer = tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            f.store(true, Ordering::SeqCst);
+        });
+        let slot = tokio::sync::Mutex::new(None);
+        let recording_started = AtomicBool::new(false); // stop cleared it before we stored
+
+        install_timeout_handle(&slot, timer, &recording_started).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        assert!(!fired.load(Ordering::SeqCst), "stale timer must not fire");
+        assert!(slot.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn should_keep_timeout_timer_while_recording() {
+        let timer = tauri::async_runtime::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let slot = tokio::sync::Mutex::new(None);
+        let recording_started = AtomicBool::new(true);
+
+        install_timeout_handle(&slot, timer, &recording_started).await;
+
+        let held = slot.lock().await.take().expect("timer must be stored");
+        held.abort();
+    }
+
+    #[test]
+    fn should_report_missing_microphone_audio_when_no_samples_captured() {
+        let msg = short_recording_message(0, "Recording").expect("empty capture must error");
+        assert!(msg.contains("microphone"), "got: {msg}");
+        assert!(!msg.contains("too short"), "got: {msg}");
+    }
+
+    #[test]
+    fn should_report_too_short_only_for_partial_captures() {
+        let msg = short_recording_message(3999, "Command recording").expect("short capture");
+        assert!(msg.starts_with("Command recording was too short"), "got: {msg}");
+        assert_eq!(short_recording_message(4000, "Recording"), None);
+    }
 
     #[test]
     fn should_debounce_single_key_repeat_release() {

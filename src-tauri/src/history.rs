@@ -140,12 +140,59 @@ impl HistoryDb {
         Ok(())
     }
 
-    /// Delete a single transcription by id.
+    /// Delete a single transcription by id, along with its saved recording.
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        let audio_path = self.get(id)?.and_then(|e| e.audio_path);
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(voxpen_core::history::DELETE_SQL, rusqlite::params![id])
             .map_err(|e| format!("delete failed: {e}"))?;
+        drop(conn);
+        if let Some(path) = audio_path {
+            crate::recording_store::remove_recording(&path);
+        }
         Ok(())
+    }
+
+    /// Drop the saved recording of an entry (after a successful retry).
+    pub fn discard_recording(&self, id: &str) -> Result<(), String> {
+        let audio_path = self.get(id)?.and_then(|e| e.audio_path);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE transcriptions SET audio_path = NULL WHERE id = ?",
+            rusqlite::params![id],
+        )
+        .map_err(|e| format!("clear audio path failed: {e}"))?;
+        drop(conn);
+        if let Some(path) = audio_path {
+            crate::recording_store::remove_recording(&path);
+        }
+        Ok(())
+    }
+
+    /// Delete recordings that no failed entry can retry, and clear the stale
+    /// `audio_path` of non-failed entries. Returns how many files were removed.
+    pub fn reconcile_recordings(&self, dir: &std::path::Path) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE transcriptions SET audio_path = NULL \
+             WHERE audio_path IS NOT NULL AND status != 'failed'",
+            [],
+        )
+        .map_err(|e| format!("clear stale audio paths failed: {e}"))?;
+        let mut stmt = conn
+            .prepare("SELECT audio_path FROM transcriptions WHERE audio_path IS NOT NULL")
+            .map_err(|e| format!("keep list prepare failed: {e}"))?;
+        let keep = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("keep list failed: {e}"))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|e| format!("keep list row failed: {e}"))?
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        drop(stmt);
+        drop(conn);
+        Ok(crate::recording_store::sweep_orphans(dir, &keep))
     }
 }
 
@@ -316,5 +363,69 @@ mod tests {
         assert_eq!(loaded.refined_text.as_deref(), Some("refined retry"));
         assert_eq!(loaded.error_message, None);
         assert_eq!(loaded.provider, "groq");
+    }
+
+    #[test]
+    fn should_delete_saved_recording_with_history_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HistoryDb::open(dir.path().join("history.db")).unwrap();
+        let wav = dir.path().join("entry-1.wav");
+        std::fs::write(&wav, b"wav").unwrap();
+        let mut failed = entry(TranscriptionStatus::Failed);
+        failed.audio_path = Some(wav.to_string_lossy().to_string());
+        db.insert(&failed).unwrap();
+
+        db.delete(&failed.id).unwrap();
+
+        assert!(!wav.exists(), "deleting the row must not leak its WAV");
+        assert!(db.get(&failed.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn should_discard_recording_after_successful_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HistoryDb::open(dir.path().join("history.db")).unwrap();
+        let wav = dir.path().join("entry-1.wav");
+        std::fs::write(&wav, b"wav").unwrap();
+        let mut failed = entry(TranscriptionStatus::Failed);
+        failed.audio_path = Some(wav.to_string_lossy().to_string());
+        db.insert(&failed).unwrap();
+
+        db.discard_recording(&failed.id).unwrap();
+
+        assert!(!wav.exists());
+        assert_eq!(db.get(&failed.id).unwrap().unwrap().audio_path, None);
+    }
+
+    #[test]
+    fn should_keep_only_failed_entry_recordings_when_reconciling() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("recordings");
+        std::fs::create_dir_all(&rec).unwrap();
+        let db = HistoryDb::open(dir.path().join("history.db")).unwrap();
+
+        let failed_wav = rec.join("failed.wav");
+        let done_wav = rec.join("done.wav");
+        let orphan_wav = rec.join("orphan.wav");
+        for p in [&failed_wav, &done_wav, &orphan_wav] {
+            std::fs::write(p, b"wav").unwrap();
+        }
+        let mut failed = entry(TranscriptionStatus::Failed);
+        failed.id = "failed".to_string();
+        failed.audio_path = Some(failed_wav.to_string_lossy().to_string());
+        let mut done = entry(TranscriptionStatus::Completed);
+        done.id = "done".to_string();
+        done.audio_path = Some(done_wav.to_string_lossy().to_string());
+        db.insert(&failed).unwrap();
+        db.insert(&done).unwrap();
+
+        let removed = db.reconcile_recordings(&rec).unwrap();
+
+        assert_eq!(removed, 2);
+        assert!(failed_wav.exists(), "a failed entry must stay retryable");
+        assert!(!done_wav.exists());
+        assert!(!orphan_wav.exists());
+        assert_eq!(db.get("done").unwrap().unwrap().audio_path, None);
+        assert!(db.get("failed").unwrap().unwrap().audio_path.is_some());
     }
 }

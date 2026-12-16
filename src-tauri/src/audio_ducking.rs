@@ -287,6 +287,8 @@ mod linux_impl {
     pub struct LinuxAudioDucker {
         saved: Mutex<Vec<SavedSinkInput>>,
         our_pid: String,
+        /// `pactl` executable; overridable so tests can use a fake.
+        pactl: String,
     }
 
     impl LinuxAudioDucker {
@@ -303,10 +305,15 @@ mod linux_impl {
                 return None;
             }
 
-            Some(Self {
+            Some(Self::with_pactl("pactl"))
+        }
+
+        fn with_pactl(pactl: &str) -> Self {
+            Self {
                 saved: Mutex::new(Vec::new()),
                 our_pid: std::process::id().to_string(),
-            })
+                pactl: pactl.to_string(),
+            }
         }
 
         /// Parse `pactl list sink-inputs` output to extract (index, volume, pid) tuples.
@@ -365,7 +372,16 @@ mod linux_impl {
             let target_pct = volume_percent.min(100);
             let target = format!("{target_pct}%");
 
-            let output = Command::new("pactl")
+            // Hold the lock for the whole duck. A `restore()` that arrives
+            // while we are still listing/lowering must wait, otherwise it sees
+            // an empty list and the lowered volumes are never put back.
+            // Recover from a poisoned mutex.
+            let mut saved = self
+                .saved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let output = Command::new(&self.pactl)
                 .args(["list", "sink-inputs"])
                 .output()
                 .map_err(|e| AppError::Audio(format!("pactl list: {e}")))?;
@@ -379,11 +395,6 @@ mod linux_impl {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let inputs = Self::parse_sink_inputs(&stdout);
 
-            // Recover from a poisoned mutex
-            let mut saved = self
-                .saved
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             saved.clear();
 
             for (index, volume, pid) in inputs {
@@ -404,7 +415,7 @@ mod linux_impl {
                     volume,
                 });
 
-                let _ = Command::new("pactl")
+                let _ = Command::new(&self.pactl)
                     .args(["set-sink-input-volume", &index.to_string(), &target])
                     .output();
             }
@@ -420,7 +431,7 @@ mod linux_impl {
                 .unwrap_or_else(|e| e.into_inner());
 
             for entry in saved.iter() {
-                let _ = Command::new("pactl")
+                let _ = Command::new(&self.pactl)
                     .args([
                         "set-sink-input-volume",
                         &entry.index.to_string(),
@@ -437,6 +448,51 @@ mod linux_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn should_restore_volumes_when_restore_races_with_slow_duck() {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::Arc;
+
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("calls.log");
+            let fixture = dir.path().join("inputs.txt");
+            std::fs::write(
+                &fixture,
+                "Sink Input #42\n\tVolume: front-left: 65536 / 100% / 0.00 dB\n\tProperties:\n\t\tapplication.process.id = \"1234\"\n",
+            )
+            .unwrap();
+            let script = dir.path().join("pactl");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = list ]; then sleep 0.4; cat {fixture}; fi\n",
+                    log = log.display(),
+                    fixture = fixture.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let ducker = Arc::new(LinuxAudioDucker::with_pactl(script.to_str().unwrap()));
+            let d = ducker.clone();
+            let duck = std::thread::spawn(move || d.duck(20).unwrap());
+            // Release the hotkey while `pactl list` is still running.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            ducker.restore().unwrap();
+            duck.join().unwrap();
+
+            let calls = std::fs::read_to_string(&log).unwrap();
+            let sets: Vec<&str> = calls
+                .lines()
+                .filter(|l| l.starts_with("set-sink-input-volume"))
+                .collect();
+            assert_eq!(
+                sets,
+                vec!["set-sink-input-volume 42 20%", "set-sink-input-volume 42 100%"],
+                "restore must put the original volume back after duck lowered it"
+            );
+        }
 
         #[test]
         fn should_parse_empty_output() {
