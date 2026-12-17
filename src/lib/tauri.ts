@@ -54,6 +54,16 @@ export async function getHistory(
   return invoke<TranscriptionEntry[]>("get_history", { limit, offset });
 }
 
+export type HistoryExportFormat = "json" | "txt";
+
+export async function exportHistory(format: HistoryExportFormat): Promise<string> {
+  return invoke<string>("export_history", { format });
+}
+
+export async function writeTextFile(filePath: string, content: string): Promise<void> {
+  return invoke("write_text_file", { filePath, content });
+}
+
 export async function deleteHistoryEntry(id: string): Promise<void> {
   return invoke("delete_history_entry", { id });
 }

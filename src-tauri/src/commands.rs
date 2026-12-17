@@ -387,6 +387,56 @@ pub async fn get_history(
     state.history.query(limit, offset)
 }
 
+/// Export every history entry as a string (`"json"` or `"txt"`), newest first.
+#[tauri::command]
+pub async fn export_history(
+    state: tauri::State<'_, AppState>,
+    format: String,
+) -> Result<String, String> {
+    let entries = state.history.query(u32::MAX, 0)?;
+    format_history_export(&entries, &format)
+}
+
+/// Render history entries for export. `json` is a pretty-printed array of the
+/// full entries; `txt` is a human-readable log (refined text first, original
+/// kept below it when it differs, error message for failed rows).
+fn format_history_export(entries: &[TranscriptionEntry], format: &str) -> Result<String, String> {
+    match format {
+        "json" => serde_json::to_string_pretty(entries)
+            .map_err(|e| format!("Failed to serialize history: {e}")),
+        "txt" => {
+            let blocks: Vec<String> = entries
+                .iter()
+                .map(|entry| {
+                    let when = chrono::DateTime::from_timestamp(entry.timestamp, 0)
+                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .unwrap_or_else(|| entry.timestamp.to_string());
+                    let mut block = format!(
+                        "[{when}] {:?} · {} · {}\n{}",
+                        entry.language,
+                        entry.provider,
+                        entry.status.as_str(),
+                        entry.display_text(),
+                    );
+                    let refined_differs = entry
+                        .refined_text
+                        .as_deref()
+                        .is_some_and(|refined| refined != entry.original_text);
+                    if refined_differs {
+                        block.push_str(&format!("\nOriginal: {}", entry.original_text));
+                    }
+                    if let Some(error) = entry.error_message.as_deref().filter(|e| !e.is_empty()) {
+                        block.push_str(&format!("\nError: {error}"));
+                    }
+                    block
+                })
+                .collect();
+            Ok(blocks.join("\n\n"))
+        }
+        other => Err(format!("Unsupported export format: {other}")),
+    }
+}
+
 /// Search transcription history by text content.
 #[tauri::command]
 pub async fn search_history(
@@ -1198,6 +1248,91 @@ mod tests {
         assert_eq!(mime_for_extension("pdf"), None);
         assert_eq!(mime_for_extension("mp4"), None);
         assert_eq!(mime_for_extension(""), None);
+    }
+
+    fn history_entry(
+        id: &str,
+        timestamp: i64,
+        original: &str,
+        refined: Option<&str>,
+        status: TranscriptionStatus,
+        error: Option<&str>,
+    ) -> TranscriptionEntry {
+        TranscriptionEntry {
+            id: id.to_string(),
+            timestamp,
+            original_text: original.to_string(),
+            refined_text: refined.map(str::to_string),
+            language: Language::English,
+            audio_duration_ms: 1200,
+            provider: "groq".to_string(),
+            status,
+            error_message: error.map(str::to_string),
+            audio_path: None,
+            kind: voxpen_core::history::TranscriptionKind::Dictation,
+            llm_provider: None,
+            llm_model: None,
+        }
+    }
+
+    #[test]
+    fn should_export_history_as_json_array_roundtrip() {
+        let entries = vec![
+            history_entry(
+                "a",
+                1_700_000_000,
+                "um hello",
+                Some("Hello."),
+                TranscriptionStatus::Completed,
+                None,
+            ),
+            history_entry(
+                "b",
+                1_700_000_100,
+                "broken",
+                None,
+                TranscriptionStatus::Failed,
+                Some("HTTP 500"),
+            ),
+        ];
+
+        let json = format_history_export(&entries, "json").unwrap();
+        let parsed: Vec<TranscriptionEntry> = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(parsed, entries);
+    }
+
+    #[test]
+    fn should_export_history_as_plain_text_with_original_and_error() {
+        let completed = TranscriptionStatus::Completed;
+        let entries = vec![
+            history_entry("a", 1_700_000_000, "um hello", Some("Hello."), completed.clone(), None),
+            history_entry("b", 1_700_000_100, "same", Some("same"), completed, None),
+            history_entry(
+                "c",
+                1_700_000_200,
+                "lost audio",
+                None,
+                TranscriptionStatus::Failed,
+                Some("HTTP 500"),
+            ),
+        ];
+
+        let txt = format_history_export(&entries, "txt").unwrap();
+
+        assert_eq!(
+            txt,
+            "[2023-11-14 22:13:20 UTC] English · groq · completed\nHello.\nOriginal: um hello\n\n\
+             [2023-11-14 22:15:00 UTC] English · groq · completed\nsame\n\n\
+             [2023-11-14 22:16:40 UTC] English · groq · failed\nlost audio\nError: HTTP 500"
+        );
+    }
+
+    #[test]
+    fn should_export_empty_history_and_reject_unknown_format() {
+        assert_eq!(format_history_export(&[], "json").unwrap(), "[]");
+        assert_eq!(format_history_export(&[], "txt").unwrap(), "");
+        assert!(format_history_export(&[], "csv").is_err());
     }
 
     #[test]

@@ -646,9 +646,18 @@ pub(crate) async fn chat_completion_with_provider(
         .ok_or_else(|| AppError::Refinement("no response from LLM".to_string()))?;
 
     // Clean up wrapper tags that models may echo from our prompt scaffolding.
-    let text = clean_llm_output(&text);
+    let cleaned = clean_llm_output(&text);
 
-    Ok(text)
+    // A response made only of reasoning (e.g. truncated mid-`<think>`) leaves
+    // nothing to paste; surface an error so callers fall back to the raw text.
+    // Blank responses without think tags keep their existing behavior.
+    if cleaned.is_empty() && text.contains("<think>") {
+        return Err(AppError::Refinement(
+            "LLM returned only reasoning (no final text)".to_string(),
+        ));
+    }
+
+    Ok(cleaned)
 }
 
 /// Clean common model-only wrapper tags from LLM output.
@@ -1338,6 +1347,67 @@ mod tests {
     fn should_handle_empty_think_block() {
         let input = "<think></think>Just the answer";
         assert_eq!(strip_thinking_tags(input), "Just the answer");
+    }
+
+    #[test]
+    fn should_drop_unclosed_leading_think_tag_to_empty() {
+        let input = "<think>\nreasoning cut off by max_tokens";
+        assert_eq!(strip_thinking_tags(input), "");
+    }
+
+    #[test]
+    fn should_keep_answer_following_closed_multiline_think_block() {
+        let input = "<think>\nline1\nline2\n</think>\n\n第一行\n第二行";
+        assert_eq!(strip_thinking_tags(input), "第一行\n第二行");
+    }
+
+    #[tokio::test]
+    async fn should_strip_think_block_from_chat_response_content() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response_json(
+                "<think>\nplan\nmore plan\n</think>\nCleaned text.",
+            )))
+            .mount(&server)
+            .await;
+
+        let result = chat_completion_with_provider(
+            &test_chat_config("k"),
+            "sys",
+            "user",
+            "openai",
+            &format!("{}/", server.uri()),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "Cleaned text.");
+    }
+
+    #[tokio::test]
+    async fn should_error_when_chat_response_contains_only_reasoning() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_response_json("<think>truncated reasoning")),
+            )
+            .mount(&server)
+            .await;
+
+        let result = chat_completion_with_provider(
+            &test_chat_config("k"),
+            "sys",
+            "user",
+            "custom",
+            &format!("{}/", server.uri()),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::Refinement(_))));
     }
 
     #[test]

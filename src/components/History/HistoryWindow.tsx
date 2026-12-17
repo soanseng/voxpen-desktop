@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TranscriptionEntry } from "../../types/history";
-import { deleteHistoryEntry, getHistory, retryTranscription, searchHistory } from "../../lib/tauri";
+import { save } from "@tauri-apps/plugin-dialog";
+import {
+  deleteHistoryEntry,
+  exportHistory,
+  getHistory,
+  retryTranscription,
+  searchHistory,
+  writeTextFile,
+} from "../../lib/tauri";
+import type { HistoryExportFormat } from "../../lib/tauri";
 import HistoryList from "./HistoryList";
 
 const PAGE_SIZE = 50;
@@ -12,6 +21,9 @@ export default function HistoryWindow() {
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [exportStatus, setExportStatus] = useState<"idle" | "exporting" | "done" | "error">(
+    "idle",
+  );
 
   const fetchEntries = useCallback(async (searchQuery: string) => {
     setLoading(true);
@@ -66,15 +78,70 @@ export default function HistoryWindow() {
     }
   }
 
+  async function handleExport(format: HistoryExportFormat) {
+    setExportStatus("exporting");
+    try {
+      const filePath = await save({
+        defaultPath: `voxpen-history.${format}`,
+        filters: [{ name: format.toUpperCase(), extensions: [format] }],
+      });
+      if (!filePath) {
+        setExportStatus("idle");
+        return;
+      }
+      const content = await exportHistory(format);
+      await writeTextFile(filePath, content);
+      setExportStatus("done");
+    } catch {
+      setExportStatus("error");
+    }
+    setTimeout(() => setExportStatus("idle"), 2000);
+  }
+
+  const exportButtonClass =
+    "rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium " +
+    "text-gray-700 hover:bg-gray-50 disabled:opacity-50 " +
+    "dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700";
+
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-          {t("history")}
-        </h2>
-        <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-          {t("historyDescription")}
-        </p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+            {t("history")}
+          </h2>
+          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+            {t("historyDescription")}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {exportStatus === "done" && (
+            <span className="text-xs text-green-600 dark:text-green-400">
+              {t("historyExported")}
+            </span>
+          )}
+          {exportStatus === "error" && (
+            <span className="text-xs text-red-600 dark:text-red-400">
+              {t("historyExportFailed")}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={exportStatus === "exporting"}
+            onClick={() => handleExport("json")}
+            className={exportButtonClass}
+          >
+            {t("historyExportJson")}
+          </button>
+          <button
+            type="button"
+            disabled={exportStatus === "exporting"}
+            onClick={() => handleExport("txt")}
+            className={exportButtonClass}
+          >
+            {t("historyExportTxt")}
+          </button>
+        </div>
       </div>
 
       {/* Search bar */}

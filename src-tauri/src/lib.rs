@@ -673,6 +673,7 @@ pub fn run() {
             commands::test_refinement_provider,
             commands::get_history,
             commands::search_history,
+            commands::export_history,
             commands::delete_history_entry,
             commands::retry_transcription,
             commands::get_default_refinement_prompt,
